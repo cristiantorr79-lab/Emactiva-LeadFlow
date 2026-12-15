@@ -38,6 +38,7 @@ class PostgresBootstrapTests(unittest.TestCase):
             **os.environ,
             "LEADFLOW_POSTGRES_BOOTSTRAP_AUTHORIZED": "true",
             "COMPOSE_PROJECT_NAME": "lf015_synthetic",
+            "LEADFLOW_COMPOSE_PROJECT": "lf015_synthetic",
             "POSTGRES_DB": "leadflow_synthetic",
             "POSTGRES_BOOTSTRAP_USER": "bootstrap",
             "POSTGRES_MIGRATOR_USER": "migrator",

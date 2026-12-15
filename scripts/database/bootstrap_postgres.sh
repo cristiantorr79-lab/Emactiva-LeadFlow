@@ -4,7 +4,14 @@ umask 077
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd -- "$script_dir/../.." && pwd)"
-compose=(docker compose --project-directory "$repo_root" -f "$repo_root/compose.postgres-bootstrap.yaml")
+configure_project() {
+  local LC_ALL=C
+  [ -n "${COMPOSE_PROJECT_NAME:-}" ] || fail validation compose_project 21 LF015-PG-PROJECT-REQUIRED
+  [[ "$COMPOSE_PROJECT_NAME" =~ ^[a-z0-9][a-z0-9_-]{2,62}$ ]] || fail validation compose_project 22 LF015-PG-PROJECT-INVALID
+  [ "$COMPOSE_PROJECT_NAME" = "${LEADFLOW_COMPOSE_PROJECT:-}" ] || fail validation compose_project 22 LF015-PG-PROJECT-MISMATCH
+  export COMPOSE_PROJECT_NAME
+  compose=(docker compose --project-name "$COMPOSE_PROJECT_NAME" --project-directory "$repo_root" -f "$repo_root/compose.postgres-bootstrap.yaml")
+}
 service=postgres-bootstrap
 started=false
 
@@ -45,8 +52,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 [ "${LEADFLOW_POSTGRES_BOOTSTRAP_AUTHORIZED:-}" = true ] || fail authorization verify 20 LF015-PG-AUTH-REQUIRED
-[ -n "${COMPOSE_PROJECT_NAME:-}" ] || fail validation compose_project 21 LF015-PG-PROJECT-REQUIRED
-case "$COMPOSE_PROJECT_NAME" in (*[!a-zA-Z0-9_-]*|'') fail validation compose_project 22 LF015-PG-PROJECT-INVALID ;; esac
+configure_project
 export COMPOSE_DISABLE_ENV_FILE=1 APP_ENV=production
 
 for name in POSTGRES_DB POSTGRES_BOOTSTRAP_USER POSTGRES_BOOTSTRAP_PASSWORD POSTGRES_MIGRATOR_USER POSTGRES_MIGRATOR_PASSWORD POSTGRES_APP_USER POSTGRES_APP_PASSWORD; do

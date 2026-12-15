@@ -985,3 +985,10 @@ Estado de referencia: `main`/HEAD `930d50e`. Esta sección consolida la evidenci
 - Ejecuciones Codex acumuladas durante LF015-T04: 4.
 - Commit/push y cierre de issues pendientes de autorizacion.
 - LAB-LF-015 permanece ABIERTO hasta la decision final del responsable.
+
+## EDPB-T09 / B03 — Identidad del proyecto Compose
+
+- FAIL SYSTEM reproducido con runner simulado. Bootstrap seleccionaba `lf015_synthetic` y Core descartaba el nombre, con selección por directorio `emactiva-leadflow`. Ambos manifiestos usan el volumen lógico `leadflow_postgres_data`.
+- M01 §6 exige `COMPOSE_PROJECT_NAME` y `LEADFLOW_COMPOSE_PROJECT` explícitos, válidos e iguales. Ambos comandos fijan `--project-name`. Cotejar el nombre aprobado entre sesiones antes de operar.
+- PASS focalizado en `scripts/test/test_secret_runtime.py`, métodos `test_project_identity` y `test_project_rejection`. Selector Bash aislado y runner simulado, sin Docker ni proveedores reales.
+- Pendiente comprobar el proyecto y el volumen efectivos en infraestructura independiente autorizada. EDPB-T09 NOT_VERIFIED. LAB-LF-015 ABIERTO.

@@ -137,7 +137,8 @@ def resolved_environment(map_path:Path,provider_factory=GcpSecretManagerProvider
 
 
 def run_compose(action:str,environment:dict[str,str],runner=subprocess.run):
- command=["docker","compose","-f",str(COMPOSE_FILES[0]),"-f",str(COMPOSE_FILES[1])]
+ project=environment["COMPOSE_PROJECT_NAME"]
+ command=["docker","compose","--project-name",project,"-f",str(COMPOSE_FILES[0]),"-f",str(COMPOSE_FILES[1])]
  command += ["config","-q"] if action=="preflight" else ["up","-d"]
  timeout=60 if action=="preflight" else 300
  try: result=runner(command,cwd=ROOT,env=environment,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=timeout,check=False)
@@ -148,9 +149,14 @@ def run_compose(action:str,environment:dict[str,str],runner=subprocess.run):
 def main(argv=None,provider_factory=GcpSecretManagerProvider,runner=subprocess.run):
  parser=argparse.ArgumentParser(); parser.add_argument("action",choices=("preflight","start")); parser.add_argument("--map",type=Path); args=parser.parse_args(argv)
  try:
+  project=os.environ.get("COMPOSE_PROJECT_NAME","")
+  if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{2,62}",project) or project!=os.environ.get("LEADFLOW_COMPOSE_PROJECT"):
+   raise SecretRuntimeError("invalid or inconsistent Compose project")
   map_path=args.map or (Path(os.environ["LEADFLOW_SECRET_MAP_FILE"]) if os.environ.get("LEADFLOW_SECRET_MAP_FILE") else None)
   if map_path is None: raise SecretRuntimeError("secret map required")
-  environment=resolved_environment(map_path,provider_factory); run_compose("preflight",environment,runner)
+  environment=resolved_environment(map_path,provider_factory)
+  environment["COMPOSE_PROJECT_NAME"]=project
+  run_compose("preflight",environment,runner)
   if args.action=="start": run_compose("start",environment,runner)
   print(f"secret_runtime phase={args.action} status=PASS"); return 0
  except Exception:

@@ -60,6 +60,15 @@ Mapas: `LF015-SECRET-MAP-2` / `runtime-compose`; `LF015-WEB-BRIDGE-SECRET-MAP-1`
 
 Ejecutar desde la raíz de la versión entregada, en la VM autorizada. Los ejemplos suponen que un operador ha suministrado las variables requeridas mediante el mecanismo externo aprobado. No ejecutar bloques si faltan parámetros o autorizaciones. Validar recursos y propiedad de proyectos, ausencia de colisiones, espacio, dependencias e imágenes; los mocks no forman parte del runtime productivo.
 
+Antes de los preflight y del bootstrap, exportar en cada sesión administrativa y de runtime las dos variables con el mismo nombre aprobado. Usar de 3 a 63 caracteres ASCII, empezar por una letra minúscula o un dígito y continuar con minúsculas, dígitos, guiones o guiones bajos. Sustituir el marcador por el nombre autorizado.
+
+```bash
+export LEADFLOW_COMPOSE_PROJECT='<proyecto-core-aprobado>'
+export COMPOSE_PROJECT_NAME="$LEADFLOW_COMPOSE_PROJECT"
+```
+
+El bootstrap y el cargador Core rechazan nombres ausentes, inválidos o distintos y pasan el nombre mediante `--project-name`. Antes de cambiar de sesión, registrar el nombre aprobado y cotejarlo con el proyecto propietario del volumen. Los scripts comparan las variables de la sesión actual y no detectan si ambas cambian juntas entre sesiones.
+
 ### 6.1 Inicialización de PostgreSQL nuevo
 
 Solo para volumen nuevo autorizado. El proyecto Compose del bootstrap debe corresponder exactamente al Core que utilizará el volumen persistente. En una sesión administrativa protegida, suministrar las tres credenciales PostgreSQL y los nombres exigidos. Revisar primero que no existe una instalación previa.
@@ -69,11 +78,11 @@ APP_ENV=production python3 scripts/validation/validate_deployment_config.py --co
 LEADFLOW_POSTGRES_BOOTSTRAP_AUTHORIZED=true bash scripts/database/bootstrap_postgres.sh
 ```
 
-Requiere `COMPOSE_PROJECT_NAME` externo explícito. Resultado esperado: `PostgreSQL bootstrap: PASS`, migraciones aplicadas y contenedor administrativo retirado, volumen conservado. Si el volumen está inicializado o es ambiguo, detenerse; no borrar, recrear ni repetir bootstrap. Las actualizaciones de instalaciones existentes requieren procedimiento de migración y respaldo específico. Eliminar la disponibilidad de credenciales privilegiadas en la sesión antes de iniciar runtime.
+Resultado esperado: `PostgreSQL bootstrap: PASS`, migraciones aplicadas y contenedor administrativo retirado, volumen conservado. Si el volumen está inicializado o es ambiguo, detenerse; no borrar, recrear ni repetir bootstrap. Las actualizaciones de instalaciones existentes requieren procedimiento de migración y respaldo específico. Eliminar la disponibilidad de credenciales privilegiadas en la sesión antes de iniciar runtime.
 
 ### 6.2 Runtime Core
 
-Preparar imágenes de la versión y configuración no secreta. Antes de cualquier bootstrap, verificar también los tres preflight de configuración, cuando todos sus requisitos estén preparados; estos no inician servicios. El mapa runtime únicamente incluye los nueve secretos autorizados. Comprobar que el proyecto real de Compose coincide con el usado en bootstrap; el wrapper Core no fija un nombre de proyecto mediante `-p` ni garantiza conservar `COMPOSE_PROJECT_NAME` del entorno. No asumir que exportarlo basta. Comprobar el nombre efectivo de Compose con el directorio de checkout y los manifiestos aprobados antes de bootstrap; usar ese mismo nombre para todos los pasos. Si no coincide con la instalación autorizada, detenerse sin crear volúmenes. Recargar la configuración externa de la sesión runtime y usar el mapa privado correspondiente.
+Preparar imágenes de la versión y configuración no secreta. Antes de cualquier bootstrap, verificar también los tres preflight de configuración, cuando todos sus requisitos estén preparados; estos no inician servicios. El mapa runtime únicamente incluye los nueve secretos autorizados. Verificar que ambas variables coinciden con el nombre registrado durante el bootstrap. Si no se puede confirmar la identidad, detenerse antes del arranque. Recargar la configuración externa de la sesión runtime y usar el mapa privado correspondiente.
 
 ```bash
 python3 scripts/admin/compose_with_secrets.py preflight --map "$LEADFLOW_SECRET_MAP_FILE"
@@ -92,7 +101,6 @@ Esperar `status=PASS`; verificar PostgreSQL, Adapters y n8n healthy, proyecto co
 El aprovisionador `scripts/n8n/provision_n8n.py` reutiliza el mapa runtime LF015-SECRET-MAP-2. Requiere n8n 2.28.6 iniciado, proyecto Core explícito y mapa externo protegido. La versión local reportada reconcilia contenido y actividad, evita reimportar elementos equivalentes y limita la exportación descifrada al ID `leadflow-postgres`. H04/H05 cuentan con QA focalizado reportado (8/8 y 9/9 respectivamente); ejecución real y detección de ausencia siguen NOT_VERIFIED.
 
 ```bash
-export LEADFLOW_COMPOSE_PROJECT='<proyecto-core-aprobado>'
 python3 scripts/n8n/provision_n8n.py preflight --map "$LEADFLOW_SECRET_MAP_FILE"
 ```
 

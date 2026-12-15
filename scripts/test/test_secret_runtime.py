@@ -6,6 +6,7 @@ import importlib.util
 import io
 import json
 import os
+import subprocess
 import tempfile
 import unittest
 from contextlib import redirect_stderr,redirect_stdout
@@ -37,6 +38,7 @@ class SecretRuntimeTests(unittest.TestCase):
   self.module=load_module()
   self.validator=self.module.load_validator(); self.runtime_names=set(self.validator.RUNTIME_SECRET_NAMES); self.privileged_names=set(self.validator.PRIVILEGED_SECRET_NAMES)
   self.production={
+   "COMPOSE_PROJECT_NAME":"lf015_synthetic","LEADFLOW_COMPOSE_PROJECT":"lf015_synthetic",
    "POSTGRES_DB":"leadflow","POSTGRES_BOOTSTRAP_USER":"bootstrap","POSTGRES_MIGRATOR_USER":"migrator","POSTGRES_APP_USER":"app",
    "RECOVERY_ADAPTER_URL":"http://adapters:8080","ADAPTER_ALLOWED_OPERATIONS":"crm.process",
    "CRM_UPSTREAM_URL":"https://crm.example.invalid","ENRICHMENT_UPSTREAM_URL":"https://enrichment.example.invalid",
@@ -63,6 +65,42 @@ class SecretRuntimeTests(unittest.TestCase):
    code=self.module.main(["preflight","--map",str(path)],provider or self.factory(),runner or mock.Mock())
   return code,output.getvalue(),error.getvalue()
 
+ def bootstrap_project(self,env):
+  # Exercise only the pure selector. Never source or run the bootstrap script.
+  source=(ROOT/"scripts/database/bootstrap_postgres.sh").read_text()
+  start=source.index("configure_project() {")
+  selector=source[start:source.index("\n}",start)+2]
+  script='set -eu\nrepo_root=/synthetic/other-checkout\nfail() { exit "$3"; }\n'+selector
+  script+='\nconfigure_project\nprintf "%s\\n" "${compose[@]}"'
+  return subprocess.run(["bash","--noprofile","--norc","-c",script],env=env,text=True,capture_output=True)
+
+ def test_project_identity(self):
+  project=self.production["COMPOSE_PROJECT_NAME"]
+  selected=self.bootstrap_project(self.production)
+  self.assertEqual(selected.returncode,0,selected.stderr)
+  self.assertEqual(selected.stdout.splitlines()[:4],["docker","compose","--project-name",project])
+  runner=mock.Mock(return_value=mock.Mock(returncode=0))
+  with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ,self.production,clear=True):
+   path=self.secret_map(Path(tmp)/"map.json")
+   self.assertEqual(self.module.main(["start","--map",str(path)],self.factory(),runner),0)
+  self.assertEqual([call.args[0][-2:] for call in runner.call_args_list],[["config","-q"],["up","-d"]])
+  for call in runner.call_args_list:
+   self.assertEqual(call.args[0][:4],selected.stdout.splitlines()[:4])
+   self.assertEqual(call.kwargs["env"]["COMPOSE_PROJECT_NAME"],project)
+
+ def test_project_rejection(self):
+  for actual,approved in [(None,"abc"),("abc",None),("abc","xyz"),("",""),("ABC","ABC"),
+                          ("-bad","-bad"),("ab","ab"),("a"*64,"a"*64),("abc ","abc ")]:
+   with self.subTest(actual=actual,approved=approved):
+    env={k:v for k,v in {"COMPOSE_PROJECT_NAME":actual,"LEADFLOW_COMPOSE_PROJECT":approved}.items() if v is not None}
+    self.assertIn(self.bootstrap_project(env).returncode,(21,22))
+    runner=mock.Mock()
+    with mock.patch.object(self.module,"resolved_environment") as resolve:
+     code,_,_=self.invoke(Path("unused.json"),runner=runner,environment=env)
+     self.assertEqual(code,1)
+     resolve.assert_not_called()
+     runner.assert_not_called()
+
  def test_runtime_contract_has_explicit_versions_and_excludes_privileged_secrets(self):
   with tempfile.TemporaryDirectory() as temporary:
    path=self.secret_map(Path(temporary)/"map.json"); identity,references=self.module.load_map(path,self.runtime_names)
@@ -87,7 +125,7 @@ class SecretRuntimeTests(unittest.TestCase):
    )
    for path in cases:
     with self.subTest(path=path.name):
-     code,out,err=self.invoke(path,provider,runner); self.assertEqual(code,1); self.assertEqual(out,""); self.assertNotIn("latest",err)
+     code,out,err=self.invoke(path,provider,runner,self.production); self.assertEqual(code,1); self.assertEqual(out,""); self.assertNotIn("latest",err)
    provider.assert_not_called(); runner.assert_not_called()
 
  def test_authorized_resolution_returns_only_runtime_values(self):
