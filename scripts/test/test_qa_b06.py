@@ -54,6 +54,45 @@ class B07R01(unittest.TestCase):
             qa.projection(data, "postgres")
 
 
+class B07R03(unittest.TestCase):
+    def test_inherited_image_defaults(self):
+        for service in qa.SERVICES:
+            for fields in ({}, {"command": None}, {"entrypoint": None},
+                           {"command": None, "entrypoint": None}):
+                with self.subTest(service=service, fields=fields):
+                    data = model(service)
+                    data["services"][service].update(fields)
+                    self.assertEqual(qa.projection(data, service),
+                                     (f"{qa.PROJECT}-{service}-1", qa.NETWORK, qa.VOLUME))
+
+    def test_reject_explicit_overrides(self):
+        for field in ("command", "entrypoint"):
+            for value in ("", [], False, 0, {}, "postgres", ["postgres"]):
+                data = model("postgres")
+                pg = data["services"]["postgres"]
+                pg.update(command=None, entrypoint=None)
+                pg[field] = value
+                with self.subTest(field=field, value=value), self.assertRaisesRegex(
+                        RuntimeError, "service override"):
+                    qa.projection(data, "postgres")
+
+    def test_preserve_service_guards(self):
+        for field, value, reason in (
+            ("unknown", None, "service properties"),
+            ("privileged", True, "service properties"),
+            ("ports", ["5432:5432"], "service properties"),
+            ("network_mode", "host", "service properties"),
+            ("image", "postgres:latest", "service image"),
+            ("networks", {qa.LIVE + "_default": None}, "protected project reference"),
+        ):
+            data = model("postgres-bootstrap")
+            pg = data["services"]["postgres-bootstrap"]
+            pg.update(command=None, entrypoint=None)
+            pg[field] = value
+            with self.subTest(field=field), self.assertRaisesRegex(RuntimeError, reason):
+                qa.projection(data, "postgres-bootstrap")
+
+
 class Fake:
     def __init__(self):
         self.resources = {}

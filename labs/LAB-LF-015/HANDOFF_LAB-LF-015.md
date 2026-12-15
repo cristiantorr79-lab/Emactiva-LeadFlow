@@ -1023,3 +1023,11 @@ En la revisión `5235cf2bd66a46d4c406a726958e4cf61fcca068`, la consulta de solo 
 La comparación exacta en `projection()` esperaba solo `name` en la red. El objeto IPAM vacío no configura subredes, driver ni opciones. Se admite únicamente esa segunda representación exacta de la red. El volumen mantiene la comparación original. Se rechazan nombres divergentes, recursos externos, drivers, opciones y campos desconocidos.
 
 Validación sintética limitada a `python3 -B scripts/test/test_qa_b06.py B07R01`, 3/3 PASS. Sin creación de recursos ni nueva ejecución de B07. Queda pendiente comprobar las fases posteriores bajo nueva autorización. B07 FAIL CONTROLADO. EDPB-T09 NOT_VERIFIED. LAB-LF-015 ABIERTO.
+
+### B07-R03 — Propiedades del servicio PostgreSQL
+
+En la base `d9a80a05127379987e3813405c164e802f1e4d84`, la consulta aislada de solo lectura `docker compose config --format json` produjo el mismo diagnóstico en `postgres-bootstrap` y `postgres`. Propiedades permitidas = false, imagen exacta `postgres:17.6-bookworm` = true, ausencia de referencias a `emactiva-leadflow` = true. Las únicas propiedades adicionales fueron `command: null` y `entrypoint: null`. Ambas conservan los valores predeterminados de la imagen.
+
+En `projection()` esos dos campos pueden faltar o valer estrictamente null. Se rechazan las cadenas y listas vacías, cualquier otro valor explícito y propiedades desconocidas incluso nulas. Los diagnósticos separan propiedades, sustituciones, imagen y referencias protegidas sin mostrar contenido del servicio.
+
+Pruebas nuevas `python3 -B scripts/test/test_qa_b06.py B07R03`, 3/3 PASS. Sin reejecución de B07 ni creación de recursos. Queda pendiente validar las fases posteriores en un retest autorizado. B07 FAIL CONTROLADO. EDPB-T09 NOT_VERIFIED. LAB-LF-015 ABIERTO.

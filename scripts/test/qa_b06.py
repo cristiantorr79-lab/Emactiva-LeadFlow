@@ -87,7 +87,11 @@ def projection(model, service):
     allowed_networks = ({"name": NETWORK}, {"name": NETWORK, "ipam": {}})
     require(volume == {"name": VOLUME} and network in allowed_networks, "resource overrides")
     allowed = {"image", "restart", "logging", "environment", "healthcheck", "networks", "volumes"}
-    require(set(pg) <= allowed and pg["image"] == IMAGE and LIVE not in json.dumps(pg), "service")
+    # Compose serializes inherited image defaults as null. Empty strings/lists override them.
+    require(set(pg) <= allowed | {"command", "entrypoint"}, "service properties")
+    require(pg.get("command") is None and pg.get("entrypoint") is None, "service override")
+    require(pg.get("image") == IMAGE, "service image")
+    require(LIVE not in json.dumps(pg), "protected project reference")
     require(pg["networks"] == {"default": None}, "network")
     mount, = pg["volumes"]
     require(mount.get("volume", {}) == {} and
