@@ -20,6 +20,40 @@ def model(service):
     }
 
 
+class B07R01(unittest.TestCase):
+    def test_default_network_forms(self):
+        for service in qa.SERVICES:
+            for extra in ({}, {"ipam": {}}):
+                with self.subTest(service=service, extra=extra):
+                    data = model(service)
+                    data["networks"]["default"].update(extra)
+                    self.assertEqual(qa.projection(data, service),
+                                     (f"{qa.PROJECT}-{service}-1", qa.NETWORK, qa.VOLUME))
+
+    def test_reject_other_ipam_forms(self):
+        for ipam in (None, False, [], "", {"driver": "default"}, {"config": []},
+                     {"config": [{"subnet": "192.0.2.0/24"}]}, {"options": {}}, {"unknown": 1}):
+            data = model("postgres")
+            data["networks"]["default"]["ipam"] = ipam
+            with self.subTest(ipam=ipam), self.assertRaisesRegex(RuntimeError, "resource overrides"):
+                qa.projection(data, "postgres")
+
+    def test_reject_resource_overrides(self):
+        for section, key in (("networks", "default"), ("volumes", qa.KEY)):
+            for override in ({"external": True}, {"name": qa.LIVE}, {"driver": "custom"},
+                             {"driver_opts": {"type": "none", "o": "bind"}}, {"unknown": {}}):
+                data = model("postgres-bootstrap")
+                data["networks"]["default"]["ipam"] = {}
+                data[section][key].update(override)
+                with self.subTest(section=section, override=override), self.assertRaisesRegex(
+                        RuntimeError, "resource overrides"):
+                    qa.projection(data, "postgres-bootstrap")
+        data = model("postgres")
+        data["volumes"][qa.KEY]["ipam"] = {}
+        with self.assertRaisesRegex(RuntimeError, "resource overrides"):
+            qa.projection(data, "postgres")
+
+
 class Fake:
     def __init__(self):
         self.resources = {}

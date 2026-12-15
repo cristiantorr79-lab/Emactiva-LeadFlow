@@ -1012,3 +1012,14 @@ Cada intento registra `intent` antes de crear y `returned` al recibir el identif
 El registro distingue intención de retirada y retirada confirmada. Ante `cleanup-failed`, revisar `remaining` y el intento de creación en contexto con los eventos anteriores. Una retirada sin confirmación requiere comprobar la identidad de nuevo. El fallo original se conserva aunque falle la limpieza. No asumir ausencia de residuos ni borrar por nombre solamente. Siguen vigentes la ventana exclusiva y la limitación de identidad de volúmenes locales.
 
 Validación sintética B06-R01, 14/14 pruebas focalizadas. Sin Docker real. EDPB-T09 NOT_VERIFIED. LAB-LF-015 ABIERTO.
+
+### B07-R01 — Representación de la red implícita
+
+En la revisión `5235cf2bd66a46d4c406a726958e4cf61fcca068`, la consulta de solo lectura `docker compose config --format json` con el entorno sintético de B06 devolvió en ambas rutas (`postgres-bootstrap` y `postgres`) las mismas estructuras.
+
+- `networks.default` = `{"name":"lf015_b03_qa_01_default","ipam":{}}`
+- `volumes.leadflow_postgres_data` = `{"name":"lf015_b03_qa_01_leadflow_postgres_data"}`
+
+La comparación exacta en `projection()` esperaba solo `name` en la red. El objeto IPAM vacío no configura subredes, driver ni opciones. Se admite únicamente esa segunda representación exacta de la red. El volumen mantiene la comparación original. Se rechazan nombres divergentes, recursos externos, drivers, opciones y campos desconocidos.
+
+Validación sintética limitada a `python3 -B scripts/test/test_qa_b06.py B07R01`, 3/3 PASS. Sin creación de recursos ni nueva ejecución de B07. Queda pendiente comprobar las fases posteriores bajo nueva autorización. B07 FAIL CONTROLADO. EDPB-T09 NOT_VERIFIED. LAB-LF-015 ABIERTO.

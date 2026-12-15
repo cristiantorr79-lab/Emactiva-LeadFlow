@@ -83,7 +83,9 @@ def projection(model, service):
     pg = model["services"][service]
     volume = model["volumes"][KEY]
     network = model["networks"]["default"]
-    require(volume == {"name": VOLUME} and network == {"name": NETWORK}, "resource overrides")
+    # Compose may serialize the implicit network with an empty IPAM object.
+    allowed_networks = ({"name": NETWORK}, {"name": NETWORK, "ipam": {}})
+    require(volume == {"name": VOLUME} and network in allowed_networks, "resource overrides")
     allowed = {"image", "restart", "logging", "environment", "healthcheck", "networks", "volumes"}
     require(set(pg) <= allowed and pg["image"] == IMAGE and LIVE not in json.dumps(pg), "service")
     require(pg["networks"] == {"default": None}, "network")
