@@ -65,7 +65,7 @@ Ejecutar desde la raíz de la versión entregada, en la VM autorizada. Los ejemp
 Solo para volumen nuevo autorizado. El proyecto Compose del bootstrap debe corresponder exactamente al Core que utilizará el volumen persistente. En una sesión administrativa protegida, suministrar las tres credenciales PostgreSQL y los nombres exigidos. Revisar primero que no existe una instalación previa.
 
 ```bash
-python3 scripts/validation/validate_deployment_config.py --context postgres-admin
+APP_ENV=production python3 scripts/validation/validate_deployment_config.py --context postgres-admin
 LEADFLOW_POSTGRES_BOOTSTRAP_AUTHORIZED=true bash scripts/database/bootstrap_postgres.sh
 ```
 
@@ -119,6 +119,8 @@ WEB_GATEWAY_UPSTREAM_URL=http://web-bridge:8080/lead
 ```
 
 Usar orígenes HTTPS canónicos sin espacios, rutas, comodines ni puerto predeterminado explícito. H12 cuenta con PASS SYSTEM reportado; aplicación en entorno real pendiente. Comprobar igualdad de las dos allowlists operativamente y presencia de todos los hostnames requeridos en Turnstile; el Site Key debe pertenecer al widget autorizado. El dominio del formulario es independiente de la IP HTTPS del endpoint. El soporte de endpoint propio por DNS queda fuera del procedimiento comprobado (H11).
+
+El preflight del Gateway ejecuta un contenedor temporal de Caddy para validar la configuración sin iniciar el servicio permanente.
 
 Con mapas externos, red e imágenes preparados:
 
