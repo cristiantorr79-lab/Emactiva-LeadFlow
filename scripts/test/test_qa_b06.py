@@ -24,6 +24,8 @@ class Fake:
     def __init__(self):
         self.resources = {}
         self.calls = []
+        self.lost = self.inspect_failure = self.remove_failure = None
+        self.foreign = self.duplicate = self.wrong_id = False
         self.collision = self.fail = self.tamper = self.drift = self.busy = False
 
     def __call__(self, kind, op, *args):
@@ -33,6 +35,12 @@ class Fake:
         if kind == "image" and op == "inspect":
             return "sha256:" + "a"*64
         if op == "ls":
+            if "--no-trunc" in args or (kind == "volume" and "--format" in args):
+                rows = [name if kind == "volume" else f"{name} {identifier}"
+                        for identifier, (stored, name, _) in self.resources.items() if stored == kind]
+                if self.duplicate:
+                    rows *= 2
+                return "\n".join(rows)
             if self.busy and "-aq" in args:
                 return "foreign"
             if self.collision and kind == "volume":
@@ -49,9 +57,20 @@ class Fake:
             token = next(a.split("=")[1] for a in args if a.startswith(qa.RUN+"="))
             identifier = name if kind == "volume" else f"{len(self.resources)+1:064x}"
             self.resources[identifier] = (kind, name, token)
+            if self.lost == kind:
+                if self.foreign:
+                    self.resources[identifier] = (kind, name, "other")
+                raise TimeoutError("lost response")
+            if self.wrong_id:
+                return "f"*64
             return identifier
         if op in ("inspect", "rm"):
             identifier = args[-1]
+            if op == "inspect" and self.inspect_failure == kind:
+                self.inspect_failure = None
+                raise RuntimeError("first inspect failed")
+            if op == "rm" and self.remove_failure == kind:
+                raise RuntimeError("remove failed")
             stored, name, token = self.resources[identifier]
             if kind != stored:
                 raise AssertionError("wrong kind")
@@ -134,6 +153,62 @@ class B06(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "partial"):
             self.exercise()
         self.assertFalse(self.fake.resources)
+
+    def test_created_then_verify_failed(self):
+        self.fake.inspect_failure = "container"
+        with self.assertRaisesRegex(RuntimeError, "first inspect failed"):
+            self.exercise()
+        row = next(r for event, r in self.events if event == "reconciled")
+        self.assertEqual(row[:2], ("container", qa.PROJECT+"-postgres-bootstrap-1"))
+        self.assertLess(self.events.index(("returned", row)), self.events.index(("unverified", row)))
+        self.assertIn(("removed", row), self.events)
+        self.assertFalse(self.fake.resources)
+
+    def test_lost_response_reconciled(self):
+        for kind in ("network", "volume", "container"):
+            with self.subTest(kind=kind):
+                self.fake = Fake()
+                self.events.clear()
+                self.fake.lost = kind
+                with self.assertRaisesRegex(TimeoutError, "lost response"):
+                    self.exercise()
+                recovered, = [r for event, r in self.events if event == "reconciled"]
+                self.assertEqual(recovered[0], kind)
+                self.assertIn(("unverified", (*recovered[:2], None)), self.events)
+                self.assertIn(("removed", recovered), self.events)
+                self.assertFalse(self.fake.resources)
+
+    def test_lost_response_ambiguous(self):
+        for flag in ("foreign", "duplicate"):
+            with self.subTest(flag=flag):
+                self.fake = Fake()
+                self.fake.lost = "container"
+                setattr(self.fake, flag, True)
+                with self.assertRaisesRegex(TimeoutError, "lost response") as raised:
+                    self.exercise()
+                self.assertIn("ambiguous", str(raised.exception.__cause__))
+                self.assertEqual(self.events[-1][0], "cleanup-failed")
+                self.assertFalse(any(c[1] == "rm" for c in self.fake.calls))
+
+    def test_returned_id_cannot_be_replaced(self):
+        self.fake.wrong_id = True
+        self.fake.inspect_failure = "network"
+        with self.assertRaisesRegex(RuntimeError, "first inspect failed") as raised:
+            self.exercise()
+        self.assertIn("ID mismatch", str(raised.exception.__cause__))
+        self.assertFalse(any(c[1] == "rm" for c in self.fake.calls))
+
+    def test_partial_cleanup_preserves_primary(self):
+        self.fake.lost = "container"
+        self.fake.remove_failure = "volume"
+        with self.assertRaisesRegex(TimeoutError, "lost response") as raised:
+            self.exercise()
+        self.assertEqual(str(raised.exception.__cause__), "remove failed")
+        self.assertEqual([c[0] for c in self.fake.calls if c[1] == "rm"], ["container", "volume"])
+        event, details = self.events[-1]
+        self.assertEqual(event, "cleanup-failed")
+        self.assertEqual([r[0] for r in details["remaining"]], ["network", "volume"])
+        self.assertEqual(set(self.fake.resources), {r[2] for r in details["remaining"]})
 
     def test_changed_owner(self):
         self.fake.tamper = True

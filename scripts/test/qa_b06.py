@@ -155,6 +155,36 @@ def verify(call, record, token):
     require(call(kind, "inspect", "--format", fmt, identifier) == expected, "ambiguous ownership")
 
 
+def reconcile(call, pending, token, log):
+    """An unsuccessful inspect is never evidence that a creation failed."""
+    kind, name, returned = pending
+    args = [kind, "ls"]
+    if kind == "container":
+        args.append("-a")
+    if kind == "volume":
+        rows = call(*args, "--format", "{{.Name}}").splitlines()
+        matches = [v for v in rows if v == name]
+    else:
+        field = "{{.Names}}" if kind == "container" else "{{.Name}}"
+        rows = call(*args, "--no-trunc", "--format", field + " {{.ID}}").splitlines()
+        matches = []
+        for row in rows:
+            candidate, identifier = row.split()
+            if candidate == name:
+                matches.append(identifier)
+    if not matches and returned is None:
+        log("not-observed", pending)
+        return None
+    require(len(matches) == 1, "missing or ambiguous creation")
+    identifier = matches[0]
+    require(returned is None or returned == identifier, "creation ID mismatch")
+    record = (kind, name, identifier)
+    log("candidate", record)
+    verify(call, record, token)
+    log("reconciled", record)
+    return record
+
+
 def execute(call, routes, log):
     token = secrets.token_hex(16)
     labels = ["--label", f"{OWNER}={PROJECT}", "--label", f"{RUN}={token}"]
@@ -167,15 +197,59 @@ def execute(call, routes, log):
     require(image == call("image", "inspect", "--format", "{{.Id}}", IMAGE), "image mismatch")
     require(re.fullmatch("sha256:[0-9a-f]{64}", image), "local image")
     records = []
+    pending = None
 
     def create(kind, name, *options):
+        nonlocal pending
         require(snapshot(call) == before, "protected drift")
         log("intent", [kind, name, token])
+        pending = (kind, name, None)
         identifier = call(kind, "create", *options)
-        record = (kind, name, identifier)
-        verify(call, record, token)
-        records.append(record)
-        log("owned", record)
+        pending = (kind, name, identifier)
+        log("returned", pending)
+        verify(call, pending, token)
+        log("owned", pending)
+        records.append(pending)
+        pending = None
+
+    def cleanup():
+        observed = snapshot(call)
+        log("pre-cleanup", observed)
+        require(observed == before, "protected drift: manual review")
+        if pending is not None:
+            log("unverified", pending)
+            recovered = reconcile(call, pending, token, log)
+            if recovered is not None:
+                records.append(recovered)
+        # Verify the whole ledger before removing even the first container.
+        for record in records:
+            verify(call, record, token)
+        while records:
+            record = records[-1]
+            require(snapshot(call) == before, "protected drift during cleanup")
+            kind, name, identifier = record
+            verify(call, record, token)
+            if kind != "container":
+                require(not call("container", "ls", "-aq", "--filter", f"{kind}={name}"), "resource in use")
+            log("remove-intent", record)
+            call(kind, "rm", identifier)
+            records.pop()
+            log("removed", record)
+        vacant(call)
+        after = snapshot(call)
+        log("final", after)
+        require(before == after, "protected drift")
+
+    def finish():
+        try:
+            cleanup()
+        except BaseException as error:
+            try:
+                log("cleanup-failed", {"error": type(error).__name__,
+                                       "remaining": records.copy(), "attempt": pending})
+            except Exception:
+                pass  # A failed journal must not replace the cleanup exception.
+            raise
 
     vacant(call)
     try:
@@ -189,25 +263,15 @@ def execute(call, routes, log):
             create("container", name, "--name", name, "--pull=never", *labels,
                    "--network", records[0][2], "--mount", f"type=volume,src={volume},dst={DATA},volume-nocopy",
                    image)
-    finally:
-        observed = snapshot(call)
-        log("pre-cleanup", observed)
-        require(observed == before, "protected drift: manual review")
-        # Verify the whole ledger before removing even the first container.
-        for record in records:
-            verify(call, record, token)
-        for record in reversed(records):
-            require(snapshot(call) == before, "protected drift during cleanup")
-            kind, name, identifier = record
-            verify(call, record, token)
-            if kind != "container":
-                require(not call("container", "ls", "-aq", "--filter", f"{kind}={name}"), "resource in use")
-            call(kind, "rm", identifier)
-            log("removed", record)
-        vacant(call)
-        after = snapshot(call)
-        log("final", after)
-        require(before == after, "protected drift")
+    except BaseException as original:
+        try:
+            finish()
+        except BaseException as secondary:
+            # Preserve both tracebacks, with the operational failure outermost.
+            raise original from secondary
+        raise
+    else:
+        finish()
 
 
 if __name__ == "__main__":

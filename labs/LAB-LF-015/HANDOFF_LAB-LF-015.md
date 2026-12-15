@@ -1004,3 +1004,11 @@ El arnés aísla los archivos en un directorio temporal con entorno sintético y
 El registro JSONL privado indicado en consola conserva intención, identificadores, etiquetas de ejecución y comparación de los seis servicios (ID, estado, salud, reinicios e inicio). Conservarlo para revisión. Ante deriva o propiedad incierta, detenerse y revisar los recursos pendientes por registro, ID y etiquetas. No repetir a ciegas. La limpieza comprueba el inventario registrado antes de retirar contenedores por ID y después volumen y red sin consumidores. Docker identifica el volumen local por nombre, sin ID inmutable. Las consultas y operaciones no son atómicas. Un cambio concurrente, una interrupción o una respuesta perdida pueden dejar recursos pendientes. Sin exclusividad o con recursos ambiguos, NO-GO. No usar limpieza global ni intervenir en el proyecto protegido.
 
 Validación B06 offline con runner simulado. Se corrigió la comprobación de propiedad del conjunto antes de la primera retirada. Ejecución real pendiente. EDPB-T09 NOT_VERIFIED. LAB-LF-015 ABIERTO.
+
+### B06-R01 — Registro y reconciliación de creaciones
+
+Cada intento registra `intent` antes de crear y `returned` al recibir el identificador, antes de verificarlo. Si falla la creación o la verificación, la limpieza busca el nombre exacto entre los recursos del tipo previsto, incluidos los contenedores detenidos. Exige un candidato único, coincidencia del ID completo si se recibió, proyecto y token de la ejecución, además de los controles de estado y montaje de B06. Una discrepancia o consulta fallida bloquea la retirada automática. Si se perdió la respuesta y no aparece el recurso, `not-observed` solo describe esa consulta. Revisar posibles creaciones tardías antes de repetir.
+
+El registro distingue intención de retirada y retirada confirmada. Ante `cleanup-failed`, revisar `remaining` y el intento de creación en contexto con los eventos anteriores. Una retirada sin confirmación requiere comprobar la identidad de nuevo. El fallo original se conserva aunque falle la limpieza. No asumir ausencia de residuos ni borrar por nombre solamente. Siguen vigentes la ventana exclusiva y la limitación de identidad de volúmenes locales.
+
+Validación sintética B06-R01, 14/14 pruebas focalizadas. Sin Docker real. EDPB-T09 NOT_VERIFIED. LAB-LF-015 ABIERTO.
