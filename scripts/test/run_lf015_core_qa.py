@@ -38,8 +38,8 @@ def safe_diagnostic(output: str) -> str:
         if re.search(pattern, output, re.IGNORECASE): return code
     return "command_error"
 
-def run(args, env, *, capture=False, input_text=None, check=True):
-    result = subprocess.run(args, cwd=ROOT, env=env, text=True, input=input_text,
+def run(args, env, *, capture=False, input_text=None, check=True, timeout=None):
+    result = subprocess.run(args, cwd=ROOT, env=env, text=True, input=input_text, timeout=timeout,
                             stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
                             stderr=subprocess.PIPE if capture else subprocess.DEVNULL)
     if check and result.returncode:
@@ -290,6 +290,49 @@ def alert_cleanup(query, token, owned):
     guard(not alert_inventory(query, token), "residue")
 
 
+def alert_start(query, verify, cmd, owned, services, *, restart=False):
+    """Bound the command and all readiness probes by one monotonic deadline."""
+    guard(cmd[:4] == ["docker", "compose", "--project-name", P04], "project")
+    guard(services in (SERVICES[:-1], ("n8n",)) and (not restart or services == ("n8n",)), "start_scope")
+    active = SERVICES if services == ("n8n",) else services
+    ids = [owned[f"{P04}-{service}-1"][1] for service in active]
+    deadline = time.monotonic() + 120
+
+    def remaining():
+        seconds = deadline - time.monotonic()
+        guard(seconds > 0, "start_timeout")
+        return seconds
+
+    def bounded(*args):
+        try:
+            return query(*args, timeout=remaining())
+        except subprocess.TimeoutExpired:
+            raise GateError("start_timeout") from None
+
+    verify(bounded)
+    if restart:
+        bounded("docker", "restart", ids[-1])
+    else:
+        bounded(*cmd, "start", *services)
+
+    fmt = "{{.Id}} {{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}missing{{end}}"
+    while True:
+        verify(bounded)
+        rows = bounded("docker", "container", "inspect", "--format", fmt, *ids).splitlines()
+        guard(len(rows) == len(ids), "start_incomplete")
+        ready = True
+        for service, identifier, row in zip(active, ids, rows):
+            fields = row.split()
+            guard(len(fields) == 3 and fields[0] == identifier, "start_identity")
+            guard(fields[1] == "running" and fields[2] in ("starting", "healthy"), f"start_health:{service}")
+            ready = ready and fields[2] == "healthy"
+        if ready:
+            verify(bounded)
+            remaining()
+            return
+        time.sleep(min(2, remaining()))
+
+
 def p04_main(project):
     import test_n8n_alerts as alerts
     guard(project == P04 == alerts.PROJECT, "project")
@@ -301,13 +344,13 @@ def p04_main(project):
         token = uuid.uuid4().hex
         env, files = alert_settings(temp, token)
 
-        def query(*args, data=None):
-            return run(list(args), env, capture=True, input_text=data).stdout.strip()
+        def query(*args, data=None, timeout=None):
+            return run(list(args), env, capture=True, input_text=data, timeout=timeout).stdout.strip()
 
-        def baseline():
+        def baseline(probe=query):
             names = [f"emactiva-leadflow-{s}-1" for s in SERVICES]
             fmt = '{{.Name}} {{.Id}} {{.State.Status}} {{.State.Health.Status}} {{.RestartCount}} {{.State.StartedAt}}'
-            rows = query("docker", "container", "inspect", "--format", fmt, *names).splitlines()
+            rows = probe("docker", "container", "inspect", "--format", fmt, *names).splitlines()
             guard(len(rows) == 6 and {r.split()[0] for r in rows} == {"/"+n for n in names}
                   and all(" running healthy " in r for r in rows), "protected_health")
             return sorted(rows)
@@ -327,8 +370,8 @@ def p04_main(project):
             owned = alert_inventory(query, token)
             guard(len(owned) == len(SERVICES)+3, "incomplete_project")
 
-            def verify():
-                guard(baseline() == before and alert_inventory(query, token) == owned, "ownership_drift")
+            def verify(probe=query):
+                guard(baseline(probe) == before and alert_inventory(probe, token) == owned, "ownership_drift")
 
             def inside(service, *args, data=None):
                 verify()
@@ -342,15 +385,10 @@ def p04_main(project):
                 guard(query("docker", "container", "inspect", "--format", fmt, identifier) ==
                       f"created 0 500000000 {limit} 128", "runtime_limits")
 
-            def start(services):
-                verify()
-                query(*cmd, "start", "--wait", "--wait-timeout", "120", *services)
-                verify()
-
-            start(SERVICES[:-1])
+            alert_start(query, verify, cmd, owned, SERVICES[:-1])
             # The repository's Linux helper uses compose exec with COMPOSE_PROJECT_NAME.
             run_checked("database", "apply_migrations", ["bash", "scripts/database/apply_migrations.sh"], env)
-            start(["n8n"])
+            alert_start(query, verify, cmd, owned, ("n8n",))
             credential = dict(id="leadflow-postgres", name="LeadFlow PostgreSQL", type="postgres",
                               data=dict(host="postgres", database=env["POSTGRES_DB"], user=env["POSTGRES_APP_USER"],
                                         password=env["POSTGRES_APP_PASSWORD"], port=5432, ssl="disable"))
@@ -360,13 +398,7 @@ def p04_main(project):
                 inside("n8n", "sh", "-ec", 'umask 077; p=$(mktemp); cat >"$p"; n8n "import:$1" --input="$p"; rm -f "$p"',
                        "p04", kind, data=content)
             inside("n8n", "n8n", "publish:workflow", "--id=leadflow-core-initial")
-            verify()
-            query("docker", "restart", owned[P04+"-n8n-1"][1])
-            deadline = time.monotonic()+120
-            while query("docker", "inspect", "--format", "{{.State.Health.Status}}",
-                        owned[P04+"-n8n-1"][1]) != "healthy":
-                guard(time.monotonic() < deadline, "n8n_not_ready")
-                time.sleep(2)
+            alert_start(query, verify, cmd, owned, ("n8n",), restart=True)
 
             def http(url, payload=None, method=None):
                 guard(url == alerts.WEBHOOK or url in {

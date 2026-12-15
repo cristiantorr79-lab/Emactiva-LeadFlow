@@ -176,5 +176,126 @@ class P04Tests(unittest.TestCase):
                 self.exercise(effect)
 
 
+class P04StartTests(unittest.TestCase):
+    def setUp(self):
+        from unittest.mock import patch
+        import run_lf015_core_qa as qa
+        self.qa = qa
+        self.cmd = qa.compose(qa.P04, qa.CORE_FILES)
+        self.owned = {f"{qa.P04}-{s}-1": ("container", f"{i:064x}")
+                      for i, s in enumerate(qa.SERVICES, 1)}
+        self.calls = []
+        self.states = ["running healthy"]
+        self.now = 0
+        self.checks = 0
+        self.drift = None
+        for obj, attr, fn in ((qa.time, "monotonic", lambda: self.now),
+                              (qa.time, "sleep", self.advance),
+                              (qa.subprocess, "run", self.forbid)):
+            patcher = patch.object(obj, attr, fn)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def forbid(self, *args, **kwargs):
+        self.fail("external command")
+
+    def advance(self, seconds):
+        self.now += seconds
+
+    def verify(self, probe):
+        self.checks += 1
+        probe("verify")
+        if self.checks == 3 and self.drift:
+            raise self.qa.GateError(self.drift)
+
+    def query(self, *args, timeout):
+        self.assertEqual(timeout, self.phase_deadline - self.now)
+        self.assertGreater(timeout, 0)
+        self.calls.append(args)
+        if "start" in args and self.states == ["partial"]:
+            raise self.qa.GateError("partial_start")
+        if args == ("verify",) or args[:2] in (("docker", "compose"), ("docker", "restart")):
+            return ""
+        self.assertEqual(args[:4], ("docker", "container", "inspect", "--format"))
+        state = self.states.pop(0) if len(self.states) > 1 else self.states[0]
+        rows = [identifier + " running healthy" for identifier in args[5:]]
+        if state == "missing":
+            rows.pop()
+        elif state == "replaced":
+            rows[0] = "f"*64 + " running healthy"
+        else:
+            rows[-1] = args[-1] + " " + state
+        return "\n".join(rows)
+
+    def start(self, services=None, **options):
+        self.phase_deadline = self.now + 120
+        self.qa.alert_start(self.query, self.verify, self.cmd, self.owned,
+                            self.qa.SERVICES[:-1] if services is None else services, **options)
+
+    def test_explicit_start_and_ready(self):
+        self.states = ["running starting", "running healthy"]
+        self.start()
+        self.assertEqual(self.calls[1], (*self.cmd, "start", *self.qa.SERVICES[:-1]))
+        self.assertEqual(self.now, 2)
+        self.assertEqual(self.checks, 4)
+        self.start(("n8n",))
+        self.assertIn((*self.cmd, "start", "n8n"), self.calls)
+        self.start(("n8n",), restart=True)
+        self.assertIn(("docker", "restart", f"{6:064x}"), self.calls)
+        self.assertEqual(len(self.calls[-2][5:]), 6)
+
+    def test_start_timeout(self):
+        self.states = ["running starting"]
+        with self.assertRaisesRegex(self.qa.GateError, "start_timeout"):
+            self.start()
+        self.assertEqual(self.now, 120)
+        self.assertEqual(sum("start" in c for c in self.calls), 1)
+
+    def test_command_timeout(self):
+        def stalled(*args, timeout):
+            if args == ("verify",):
+                return ""
+            raise self.qa.subprocess.TimeoutExpired(args, timeout)
+        self.query = stalled
+        with self.assertRaisesRegex(self.qa.GateError, "start_timeout"):
+            self.start()
+
+    def test_unhealthy_or_missing_health(self):
+        for state in ("running unhealthy", "running missing", "exited healthy", "restarting starting"):
+            self.states = [state]
+            with self.subTest(state=state), self.assertRaisesRegex(self.qa.GateError, "start_health"):
+                self.start()
+        self.assertEqual(self.now, 0)
+
+    def test_identity_and_protected_drift(self):
+        self.states = ["replaced"]
+        with self.assertRaisesRegex(self.qa.GateError, "start_identity"):
+            self.start()
+        for self.drift in ("ownership_drift", "protected_health"):
+            self.checks = 0
+            self.states = ["running starting", "running healthy"]
+            with self.subTest(reason=self.drift), self.assertRaisesRegex(self.qa.GateError, self.drift):
+                self.start()
+
+    def test_partial_failure(self):
+        self.states = ["missing"]
+        with self.assertRaisesRegex(self.qa.GateError, "start_incomplete"):
+            self.start()
+        self.states = ["partial"]
+        with self.assertRaisesRegex(self.qa.GateError, "partial_start"):
+            self.start()
+        self.assertEqual(sum("start" in c for c in self.calls), 2)
+        self.assertFalse(any("restart" in c or "rm" in c for c in self.calls))
+
+    def test_reject_implicit_or_foreign_scope(self):
+        for services in ((), ("gateway",), ("postgres", "n8n")):
+            with self.assertRaisesRegex(self.qa.GateError, "start_scope"):
+                self.start(services)
+        self.cmd[3] = "emactiva-leadflow"
+        with self.assertRaisesRegex(self.qa.GateError, "project"):
+            self.start()
+        self.assertFalse(self.calls)
+
+
 if __name__ == "__main__":
     unittest.main()
