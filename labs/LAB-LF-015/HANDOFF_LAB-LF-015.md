@@ -1031,3 +1031,21 @@ En la base `d9a80a05127379987e3813405c164e802f1e4d84`, la consulta aislada de so
 En `projection()` esos dos campos pueden faltar o valer estrictamente null. Se rechazan las cadenas y listas vacías, cualquier otro valor explícito y propiedades desconocidas incluso nulas. Los diagnósticos separan propiedades, sustituciones, imagen y referencias protegidas sin mostrar contenido del servicio.
 
 Pruebas nuevas `python3 -B scripts/test/test_qa_b06.py B07R03`, 3/3 PASS. Sin reejecución de B07 ni creación de recursos. Queda pendiente validar las fases posteriores en un retest autorizado. B07 FAIL CONTROLADO. EDPB-T09 NOT_VERIFIED. LAB-LF-015 ABIERTO.
+
+### P04-S03 — Preparación de alertas en Core QA efímero
+
+Base `a27faf8d259ca0fd158b341a149524a4fdd30d68`. Solo se preparó el modo P04 del runner QA existente. Verificación offline con `python3 -B scripts/test/test_lf015_core_qa_runner.py P04Tests -v`, 7/7 comprobaciones sintéticas. P04 NOT_VERIFIED. GATE-PRODUCTION PENDIENTE. LAB-LF-015 ABIERTO.
+
+**NO-GO operativo hasta autorización independiente.** Requerir ventana exclusiva en el daemon Linux local, revisión de la versión a ejecutar, seis servicios protegidos saludables, imágenes QA locales aprobadas y compatibles, Bash, Python 3.10+, Compose con !override, !reset y start --wait, y capacidad libre suficiente sin afectar a los servicios protegidos. Límites propuestos por contenedor de 0,5 CPU y 128 procesos, 1 GiB para n8n y 256 MiB por servicio restante. Verificar margen de memoria, CPU y disco del host. No hay reserva ni cuota de disco. Si hay concurrencia, recursos preexistentes, propiedad incierta, límites inaplicables o destinos compartidos, detenerse.
+
+Comando exclusivo desde la raíz, solo después de autorizar creación, arranque, migración de PostgreSQL QA, importación y reinicio de n8n QA, inyección de fallos sintéticos y retirada selectiva:
+
+```bash
+python3 -B scripts/test/run_lf015_core_qa.py --p04-alerts lf015_p04_qa_01
+```
+
+No omitir la opción. La ruta habitual del runner incluye Bridge y Gateway. El modo P04 usa compose.yaml y compose.core-qa.yaml con un override temporal, sin .env, builds, pulls, puertos ni bind mounts. Red interna lf015_p04_qa_01_internal, dos volúmenes del proyecto, postgres, n8n, adapters y mocks CRM, enrichment y Slack. El ensayo de test_n8n_alerts.py rechaza el arranque directo. Las peticiones parten de n8n QA hacia los nombres internos y SQL usa el contenedor PostgreSQL QA por ID.
+
+Criterios de la ejecución futura: fallo definitivo de lookup CRM, ejecución failed y evento de entrega persistidos, una alerta exclusivamente técnica, repetición idéntica vinculada al original sin otra alerta ni cambios de contadores de mocks. Otro evento con Slack mock HTTP 500 debe conservar la causa CRM y registrar un fallo de entrega sin recursión. Se fija un intento del Adapter para distinguir recursión de reintentos. No acredita entrega real, reintentos productivos ni detección externa de caída total.
+
+Comparar el inventario protegido antes y después, incluidos IDs, salud, reinicios e inicio. Limpiar solo recursos autorizados por nombre exacto, proyecto y etiqueta única de ejecución, con IDs para contenedores y red, y nombre de volumen verificado sin consumidores. Ante deriva o fallo parcial conservar recursos ambiguos para revisión. Confirmar ausencia de residuos y estabilidad del inventario antes de aceptar. No realizar limpieza global ni reintentos automáticos.

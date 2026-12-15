@@ -2,7 +2,7 @@
 """One-shot isolated LF015 gateway-to-core QA runner."""
 from __future__ import annotations
 
-import json, os, re, shutil, socket, ssl, subprocess, tempfile, time, urllib.request, uuid
+import argparse, json, os, re, shutil, socket, ssl, subprocess, tempfile, time, urllib.request, uuid
 from urllib.error import HTTPError
 from pathlib import Path
 
@@ -66,9 +66,8 @@ def sanitized_core_state(env):
     result=run(["docker","ps","-a","--filter",f"label=com.docker.compose.project={CORE_PROJECT}","--format",'{{.Label "com.docker.compose.service"}}={{.State}}/{{.Status}}'],env,capture=True,check=False)
     return ",".join(sorted(line.strip() for line in result.stdout.splitlines() if line.strip())) or "none"
 
-def main() -> int:
-    env = os.environ.copy(); temp = Path(tempfile.mkdtemp(prefix="lf015-core-qa-")); ca = temp / "root.crt"
-    synthetic = {
+def synthetic_settings(temp):
+    return {
         "POSTGRES_DB":"leadflow_core_qa", "POSTGRES_BOOTSTRAP_USER":"lf015_bootstrap", "POSTGRES_BOOTSTRAP_PASSWORD":"synthetic-bootstrap-0000000000000001",
         "POSTGRES_MIGRATOR_USER":"lf015_migrator", "POSTGRES_MIGRATOR_PASSWORD":"synthetic-migrator-0000000000000002", "POSTGRES_APP_USER":"lf015_app", "POSTGRES_APP_PASSWORD":"synthetic-app-00000000000000000003",
         "POSTGRES_ROLE_SYNC_USER":"lf015_bootstrap", "APP_ENV":"development", "CRM_PROVIDER":"mock", "ENRICHMENT_PROVIDER":"mock", "N8N_ENCRYPTION_KEY":"synthetic-n8n-key-0000000000000000000001", "RETRY_DELAY_FIRST_SECONDS":"1", "RETRY_DELAY_SECOND_SECONDS":"1",
@@ -80,7 +79,12 @@ def main() -> int:
         "WEB_BRIDGE_TURNSTILE_SECRET_KEY":"synthetic-turnstile-key-000000000000000001", "WEB_BRIDGE_TURNSTILE_HOSTNAMES":"form.example.invalid", "WEB_BRIDGE_TURNSTILE_ACTION":"lead_submit", "WEB_BRIDGE_UPSTREAM_NETWORK":"lf015_core_qa_internal",
         "WEB_GATEWAY_BIND_ADDRESS":"127.0.0.1", "WEB_GATEWAY_HTTPS_PORT":"18447", "WEB_GATEWAY_HOST":"localhost", "WEB_GATEWAY_PUBLIC_PATH":"/lead", "WEB_GATEWAY_ALLOWED_ORIGINS":"https://form.example.invalid", "WEB_GATEWAY_UPSTREAM_URL":"http://web-bridge:8080/lead",
         "WEB_GATEWAY_MAX_BODY_BYTES":"16384", "WEB_GATEWAY_REQUEST_TIMEOUT_SECONDS":"5", "WEB_GATEWAY_UPSTREAM_TIMEOUT_SECONDS":"15", "WEB_GATEWAY_RATE_REQUESTS":"4", "WEB_GATEWAY_RATE_WINDOW_SECONDS":"30", "WEB_GATEWAY_RATE_MAX_KEYS":"100", "COMPOSE_PROFILES":"web-bridge,web-gateway-local",
-    }; env.update(synthetic); env["COMPOSE_PROJECT_NAME"]=CORE_PROJECT; env["COMPOSE_FILE"]=os.pathsep.join(map(str,CORE_FILES)); (temp / "n8n").mkdir()
+    }
+
+def main() -> int:
+    env = os.environ.copy(); temp = Path(tempfile.mkdtemp(prefix="lf015-core-qa-")); ca = temp / "root.crt"
+    synthetic = synthetic_settings(temp)
+    env.update(synthetic); env["COMPOSE_PROJECT_NAME"]=CORE_PROJECT; env["COMPOSE_FILE"]=os.pathsep.join(map(str,CORE_FILES)); (temp / "n8n").mkdir()
     main_before = sorted(run(["docker","ps","--filter","label=com.docker.compose.project=emactiva-leadflow","--format","{{.ID}}"],env,capture=True).stdout.split())
     failed = None; owned = False
     try:
@@ -167,4 +171,242 @@ def main() -> int:
         if not cleanup or main_before!=main_after: failed=failed or "cleanup_failed"
     return 1 if failed else 0
 
-if __name__ == "__main__": raise SystemExit(main())
+
+# P04 uses only the Core files and synthetic settings. No gateway, bridge or host HTTP.
+P04 = "lf015_p04_qa_01"
+NET = P04 + "_internal"
+SERVICES = ("postgres", "crm-mock", "enrichment-mock", "slack-mock", "adapters", "n8n")
+VOLUMES = {"leadflow_postgres_data": "/var/lib/postgresql/data", "leadflow_n8n_data": "/home/node/.n8n"}
+OWNER = "com.docker.compose.project"
+RUN_ID = "org.emactiva.p04.run"
+
+
+def guard(condition, reason):
+    if not condition:
+        raise GateError(reason)
+
+
+def alert_settings(temp, token):
+    settings = synthetic_settings(temp)
+    env = {k: v for k, v in settings.items() if not k.startswith(("WEB_", "COMPOSE_"))}
+    env.update(PATH="/usr/local/bin:/usr/bin:/bin", HOME=str(temp), DOCKER_CONFIG=str(temp),
+               DOCKER_HOST="unix:///var/run/docker.sock", COMPOSE_DISABLE_ENV_FILE="1",
+               COMPOSE_PROJECT_NAME=P04, LF015_CORE_QA_NETWORK=NET, LEADFLOW_ALLOWED_SOURCES="website",
+               RETRY_MAX_ATTEMPTS="1")
+    # A temporary Compose override supplies caps and per-run ownership without editing manifests.
+    overlay = temp / "limits.yaml"
+    lines = ["services:"]
+    for service in SERVICES:
+        lines += [f"  {service}:", f"    labels: {{{RUN_ID}: '{token}'}}",
+                  "    cpus: 0.5", "    pids_limit: 128",
+                  "    mem_limit: " + ("1g" if service == "n8n" else "256m"),
+                  "    pull_policy: never",
+                  '    environment: {HTTP_PROXY: "", HTTPS_PROXY: "", http_proxy: "", https_proxy: "", NO_PROXY: "*", no_proxy: "*"}']
+        if service == "n8n":
+            lines += ["    volumes: !override", "      - leadflow_n8n_data:/home/node/.n8n"]
+    lines += ["networks:", "  default:", f"    labels: {{{RUN_ID}: '{token}'}}", "volumes:"]
+    for key in VOLUMES:
+        lines += [f"  {key}:", f"    labels: {{{RUN_ID}: '{token}'}}"]
+    overlay.write_text("\n".join(lines)+"\n")
+    return env, [*CORE_FILES, overlay]
+
+
+def validate_alert_model(model, token):
+    guard(model["name"] == P04 and set(model["services"]) == set(SERVICES), "service_scope")
+    guard(set(model["networks"]) == {"default"} and set(model["volumes"]) == set(VOLUMES), "storage_scope")
+    network = model["networks"]["default"]
+    guard(network.get("internal") is True and not network.get("ipam"), "network")
+    for spec, name in [(network, NET)] + [(model["volumes"][k], P04+"_"+k) for k in VOLUMES]:
+        permitted = {"name", "labels", "internal", "ipam"} if name == NET else {"name", "labels"}
+        guard(spec["name"] == name and spec["labels"][RUN_ID] == token and
+              set(spec) <= permitted, "storage_identity")
+    services = model["services"]
+    images = {"postgres": "postgres:17.6-bookworm", "n8n": "n8nio/n8n:2.28.6",
+              "adapters": "leadflow-adapters:python-3.14.3"}
+    for name, service in services.items():
+        guard(service["image"] == images.get(name, "leadflow-mock:python-3.14.3")
+              and service.get("command") is None and service.get("entrypoint") is None, "image")
+        if name.endswith("-mock"):
+            guard(service["environment"]["MOCK_KIND"] == name.removesuffix("-mock"), "mock_kind")
+        guard(service["labels"][RUN_ID] == token and service["networks"] == {"default": None}
+              and service.get("restart") == "no" and service["pull_policy"] == "never"
+              and not any(service.get(k) for k in ("ports", "profiles", "container_name", "network_mode",
+                            "privileged", "devices", "cap_add", "extra_hosts", "volumes_from", "secrets",
+                            "configs", "pid", "ipc", "links", "external_links")), "unsafe_service")
+        guard(float(service["cpus"]) == 0.5 and int(service["pids_limit"]) == 128 and
+              int(service["mem_limit"]) == (1024 if name == "n8n" else 256)*1024**2, "resource_limits")
+        mounts = service.get("volumes", [])
+        key = {"n8n": "leadflow_n8n_data", "postgres": "leadflow_postgres_data"}.get(name)
+        guard((not mounts if not key else len(mounts) == 1 and mounts[0]["type"] == "volume" and
+               mounts[0]["source"] == key and mounts[0]["target"] == VOLUMES[key]), "mount")
+    adapter = services["adapters"]["environment"]
+    guard(not adapter.get("CRM_API_KEY") and not adapter.get("ENRICHMENT_API_KEY"), "provider_keys")
+    guard(adapter["APP_ENV"] == "development" and adapter["RETRY_MAX_ATTEMPTS"] == "1" and
+          adapter["CRM_PROVIDER"] == adapter["ENRICHMENT_PROVIDER"] == "mock" and
+          adapter["CRM_UPSTREAM_URL"] == "http://crm-mock:8080" and
+          adapter["ENRICHMENT_UPSTREAM_URL"] == "http://enrichment-mock:8080" and
+          adapter["ALERT_UPSTREAM_URL"] == "http://slack-mock:8080/webhook", "upstreams")
+    guard(services["n8n"]["environment"]["APP_ENV"] == "development", "n8n_mode")
+    guard(all(services["n8n"]["environment"][k+"_ADAPTER_URL"] == "http://adapters:8080"
+              for k in ("ALERT", "CRM", "ENRICHMENT")), "adapter_target")
+
+
+def alert_inventory(query, token):
+    """Return exact owned identifiers, failing before cleanup on ambiguous ownership."""
+    inventory = {}
+    expected = {"container": {f"{P04}-{s}-1" for s in SERVICES},
+                "network": {NET}, "volume": {P04+"_"+k for k in VOLUMES}}
+    for kind, names in expected.items():
+        args = ["docker", kind, "ls"] + (["-a"] if kind == "container" else [])
+        if kind != "volume":
+            args.append("--no-trunc")
+        fmt = "{{.Names}}" if kind == "container" else "{{.Name}}"
+        fmt += " {{.Name}}" if kind == "volume" else " {{.ID}}"
+        fmt += '|{{.Label "'+OWNER+'"}}|{{.Label "'+RUN_ID+'"}}'
+        for line in query(*args, "--format", fmt).splitlines():
+            resource, project, mark = line.split("|")
+            name, identifier = resource.split()
+            if not (name.startswith(P04) or project == P04 or mark == token):
+                continue
+            guard(name in names and project == P04 and mark == token and name not in inventory,
+                  "ambiguous_ownership")
+            guard(identifier == name if kind == "volume" else re.fullmatch("[a-f0-9]{64}", identifier),
+                  "invalid_identity")
+            inventory[name] = (kind, identifier)
+    return inventory
+
+
+def alert_cleanup(query, token, owned):
+    guard(alert_inventory(query, token) == owned, "inventory_drift")
+    for name in list(owned):
+        kind, identifier = owned[name]
+        if kind == "container":
+            query("docker", "container", "stop", "--time", "15", identifier)
+        else:
+            guard(not query("docker", "container", "ls", "-aq", "--filter", f"{kind}={name}"), "in_use")
+        guard(alert_inventory(query, token) == owned, "ownership_changed")
+        query("docker", kind, "rm", identifier)
+        del owned[name]
+    guard(not alert_inventory(query, token), "residue")
+
+
+def p04_main(project):
+    import test_n8n_alerts as alerts
+    guard(project == P04 == alerts.PROJECT, "project")
+    guard((alerts.WEBHOOK, alerts.CRM, alerts.ENRICH, alerts.SLACK) ==
+          ("http://n8n:5678/webhook/leadflow", "http://crm-mock:8080",
+           "http://enrichment-mock:8080", "http://slack-mock:8080"), "internal_targets")
+    with tempfile.TemporaryDirectory(prefix="lf015-p04-") as path:
+        temp = Path(path)
+        token = uuid.uuid4().hex
+        env, files = alert_settings(temp, token)
+
+        def query(*args, data=None):
+            return run(list(args), env, capture=True, input_text=data).stdout.strip()
+
+        def baseline():
+            names = [f"emactiva-leadflow-{s}-1" for s in SERVICES]
+            fmt = '{{.Name}} {{.Id}} {{.State.Status}} {{.State.Health.Status}} {{.RestartCount}} {{.State.StartedAt}}'
+            rows = query("docker", "container", "inspect", "--format", fmt, *names).splitlines()
+            guard(len(rows) == 6 and {r.split()[0] for r in rows} == {"/"+n for n in names}
+                  and all(" running healthy " in r for r in rows), "protected_health")
+            return sorted(rows)
+
+        before = baseline()
+        guard(not alert_inventory(query, token), "preexisting")
+        cmd = compose(P04, files)
+        config = json.loads(query(*cmd, "config", "--format", "json"))
+        validate_alert_model(config, token)
+        for image in {s["image"] for s in config["services"].values()}:
+            query("docker", "image", "inspect", "--format", "{{.Id}}", image)
+        guard(baseline() == before and not alert_inventory(query, token), "preflight_drift")
+        owned = {}
+        try:
+            # Check ownership of all six stopped containers before starting any of them.
+            query(*cmd, "create", "--no-recreate", "--no-build", "--pull", "never", *SERVICES)
+            owned = alert_inventory(query, token)
+            guard(len(owned) == len(SERVICES)+3, "incomplete_project")
+
+            def verify():
+                guard(baseline() == before and alert_inventory(query, token) == owned, "ownership_drift")
+
+            def inside(service, *args, data=None):
+                verify()
+                identifier = owned[f"{P04}-{service}-1"][1]
+                return query("docker", "exec", "-i", identifier, *args, data=data)
+
+            for service in SERVICES:
+                identifier = owned[f"{P04}-{service}-1"][1]
+                fmt = '{{.State.Status}} {{len .HostConfig.PortBindings}} {{.HostConfig.NanoCpus}} {{.HostConfig.Memory}} {{.HostConfig.PidsLimit}}'
+                limit = (1024 if service == "n8n" else 256)*1024**2
+                guard(query("docker", "container", "inspect", "--format", fmt, identifier) ==
+                      f"created 0 500000000 {limit} 128", "runtime_limits")
+
+            def start(services):
+                verify()
+                query(*cmd, "start", "--wait", "--wait-timeout", "120", *services)
+                verify()
+
+            start(SERVICES[:-1])
+            # The repository's Linux helper uses compose exec with COMPOSE_PROJECT_NAME.
+            run_checked("database", "apply_migrations", ["bash", "scripts/database/apply_migrations.sh"], env)
+            start(["n8n"])
+            credential = dict(id="leadflow-postgres", name="LeadFlow PostgreSQL", type="postgres",
+                              data=dict(host="postgres", database=env["POSTGRES_DB"], user=env["POSTGRES_APP_USER"],
+                                        password=env["POSTGRES_APP_PASSWORD"], port=5432, ssl="disable"))
+            # Same n8n CLI operations as provision_n8n.ps1, without sharing host directories.
+            for kind, content in (("credentials", json.dumps([credential])),
+                                  ("workflow", (ROOT/"workflows/leadflow_core_initial.json").read_text())):
+                inside("n8n", "sh", "-ec", 'umask 077; p=$(mktemp); cat >"$p"; n8n "import:$1" --input="$p"; rm -f "$p"',
+                       "p04", kind, data=content)
+            inside("n8n", "n8n", "publish:workflow", "--id=leadflow-core-initial")
+            verify()
+            query("docker", "restart", owned[P04+"-n8n-1"][1])
+            deadline = time.monotonic()+120
+            while query("docker", "inspect", "--format", "{{.State.Health.Status}}",
+                        owned[P04+"-n8n-1"][1]) != "healthy":
+                guard(time.monotonic() < deadline, "n8n_not_ready")
+                time.sleep(2)
+
+            def http(url, payload=None, method=None):
+                guard(url == alerts.WEBHOOK or url in {
+                    base+suffix for base in (alerts.CRM, alerts.ENRICH, alerts.SLACK)
+                    for suffix in ("/stats", "/control/failure")}, "forbidden_target")
+                code = """const fs=require('fs'), [url,method,body,auth]=JSON.parse(fs.readFileSync(0,'utf8'));
+const headers={'Content-Type':'application/json'};
+if(auth) headers['X-LeadFlow-Key']=process.env.LEADFLOW_WEBHOOK_KEY;
+fetch(url,{method,headers,redirect:'error',signal:AbortSignal.timeout(70000),
+ body:body===null?undefined:JSON.stringify(body)}).then(async r=>{
+ console.log(JSON.stringify([r.status,await r.json()]))}).catch(()=>process.exit(1))"""
+                request = [url, method or ("POST" if payload is not None else "GET"), payload, url == alerts.WEBHOOK]
+                return json.loads(inside("n8n", "node", "-e", code, data=json.dumps(request)))
+
+            def psql(sql):
+                return inside("postgres", "psql", "-X", "-Atq", "-v", "ON_ERROR_STOP=1", "-U",
+                              env["POSTGRES_MIGRATOR_USER"], "-d", env["POSTGRES_DB"], "-c", sql)
+
+            alerts.run_alerts(project, http, psql, env["LEADFLOW_WEBHOOK_KEY"])
+        finally:
+            try:
+                guard(baseline() == before, "protected_drift")
+                current = alert_inventory(query, token)
+                guard(not owned or owned == current, "cleanup_drift")
+                alert_cleanup(query, token, current)
+            finally:
+                guard(baseline() == before, "protected_postcheck")
+        print("P04 alerts PASS cleanup=PASS protected=unchanged")
+    return 0
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--p04-alerts", choices=[P04])
+    args = parser.parse_args()
+    if args.p04_alerts:
+        from test_n8n_alerts import AlertFailure
+        try:
+            raise SystemExit(p04_main(args.p04_alerts))
+        except Exception as exc:
+            print("P04 FAIL", str(exc) if isinstance(exc, (GateError, AlertFailure)) else type(exc).__name__)
+            raise SystemExit(1)
+    raise SystemExit(main())
